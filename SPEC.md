@@ -43,7 +43,9 @@ Só metadados. Nada vai para disco.
 
 4. **Cliques** — feita. Clique no sistema → chip com elemento, `arquivo:linha`, componentes pais e `data-testid`; card dono em azul; abrir o arquivo na linha.
 
-Fora de escopo: `console.error` como erro, persistência em disco, grafo com setas, outros projetos, "copiar contexto para o Claude".
+5. **Grafo** — feita. Aba "Grafo" no estilo de diagrama em colunas: rotas (ou, nos compartilhados, os cards que o importam) → card + resumo → dependências (uma amostra por categoria, até 9) → pasta/card dono. Linhas ligam só o que existe nos dados; o caminho selecionado fica verde. Só estático (índice): não depende do Chrome, mas pulsa/fica vermelho com a rota e os erros do runtime.
+
+Fora de escopo: `console.error` como erro, persistência em disco, grafo global com todos os cards ao mesmo tempo, outros projetos, "copiar contexto para o Claude".
 
 ## Como o runtime funciona
 

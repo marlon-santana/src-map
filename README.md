@@ -2,6 +2,7 @@
 
 Extensão do VS Code que mapeia a árvore de componentes do `proz-frontend` (React + CRA): acha o componente que você vai mexer e o arquivo onde o erro estourou. O visual e os filtros seguem o `cc-activity-map`. Veja o `SPEC.md` para o desenho completo.
 
+- **Grafo:** visão em colunas (rotas → card → dependências → donos) ligadas por linhas, com o caminho selecionado em verde. Navegue com ‹ › ou pelo botão "Ver no grafo" do card; clique numa rota ou dependência abre o arquivo.
 - **Mapa:** um card por feature (a pasta do componente de cada rota) e uma seção "Compartilhados". Clique abre a árvore de arquivos e as dependências; clique num arquivo abre no editor.
 - **Rota atual:** com o Chrome conectado, o card da tela em que você está pulsa, os visitados deixam rastro e uma barra mostra as últimas 10 rotas.
 - **Erros:** exceção, erro de render, promise rejeitada e HTTP 4xx/5xx deixam o card vermelho. Ao abrir o card, o arquivo da função que quebrou fica com borda vermelha (e o caminho de chamada em laranja). Clique abre na linha.
@@ -137,7 +138,7 @@ Para atualizar, baixe o `.vsix` mais novo e repita o passo 2.
 - **Anexar** — conecta a um Chrome já aberto com `--remote-debugging-port=9222`. Em abas já carregadas a rota e os erros funcionam; recarregue a aba só se os componentes montados não aparecerem.
 - **Desconectar** — para de observar. O Chrome continua aberto.
 - **Cliques na tela do sistema** — com o Chrome conectado, clicar em qualquer elemento do app faz aparecer, na barra **cliques** (abaixo do rastro de rotas), um chip com o elemento (`<button>`, `<Select />`), o `data-testid`, o `arquivo:linha` do JSX onde ele foi escrito e o componente que o renderiza. O card dono do arquivo ganha destaque azul e o mapa rola até ele (**seguir clique**). Clicar no chip abre o arquivo na linha do elemento; o `×` fecha o chip. Se o clique cair dentro de um filho ou de uma lib (ex.: o `<button>` interno de um componente do MUI), o chip aponta o `<Componente />` mais próximo escrito em `src/`. Precisa do React em modo dev (`_debugSource`), como os componentes montados.
-- Filtros e controles do cabeçalho: abas **Mapa / Erros**, papéis, "esconder compartilhados", **seguir rota atual**, **seguir clique**, **mostrar caminho laranja**, "mostrar rotas", **Limpar erros**, Reindexar. Scroll dá zoom e arrastar move o canvas.
+- Filtros e controles do cabeçalho: abas **Mapa / Grafo / Erros**, papéis, "esconder compartilhados", **seguir rota atual**, **seguir clique**, **mostrar caminho laranja**, "mostrar rotas", **Limpar erros**, Reindexar. Scroll dá zoom e arrastar move o canvas.
 
 ## Privacidade e LGPD
 

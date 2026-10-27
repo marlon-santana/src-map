@@ -19,6 +19,9 @@ const trailEl = $("trail");
 const clicksEl = $("clicks");
 const followClickEl = $("follow-click");
 const errorsWrapEl = $("errors-wrap");
+const graphWrapEl = $("graph-wrap");
+const graphScalerEl = $("graph-scaler");
+const graphStageEl = $("graph-stage");
 
 const ROLE_ALL = "Todos";
 const DEP_ORDER = ["hooks", "api", "services", "constantes", "helpers", "componentes", "compartilhados", "estado", "outros"];
@@ -43,6 +46,10 @@ let errors = []; // mais recente primeiro; só metadados (sem mensagem de erro)
 let cardErr = new Map(); // cardId -> { strong: [erro], weak: [erro] }
 const MAX_WEAK_CARDS = 25;
 const INFRA_PREFIXES = ["services/api/http/"];
+let importers = new Map(); // cardId -> cards que importam arquivos dele
+let graphCardId = null;
+let graphRouteKey = null;
+let graphDepFile = null;
 const laneState = {}; // lane -> true (colapsada) | false (aberta); ausente = padrão
 
 function loadSaved() {
@@ -54,7 +61,7 @@ function loadSaved() {
 }
 
 function save() {
-  const state = { role, hideShared: hideSharedEl.checked, showRoutes: showRoutesEl.checked, followRoute: followRouteEl.checked, followClick: followClickEl.checked, showPath: showPathEl.checked, zoomScale, laneState };
+  const state = { role, hideShared: hideSharedEl.checked, showRoutes: showRoutesEl.checked, followRoute: followRouteEl.checked, followClick: followClickEl.checked, showPath: showPathEl.checked, zoomScale, laneState, mode };
   try {
     if (vscodeApi) vscodeApi.setState(state);
     else localStorage.setItem("src-map:ui", JSON.stringify(state));
@@ -147,7 +154,10 @@ treeWrapEl.addEventListener(
   { passive: false }
 );
 
-window.addEventListener("resize", layoutStage);
+window.addEventListener("resize", () => {
+  layoutStage();
+  if (mode === "graph") fitGraph();
+});
 
 /* ── Índice e filtros ──────────────────────────────────────────────── */
 
@@ -183,6 +193,14 @@ function prepare(payload) {
   for (const card of index.cards) {
     walkTree(card.tree, card.id);
     for (const dep of card.deps) add(dep.file, card.id);
+  }
+  importers = new Map();
+  for (const card of index.cards) {
+    for (const dep of card.deps) {
+      if (!dep.cardId || dep.cardId === card.id) continue;
+      if (!importers.has(dep.cardId)) importers.set(dep.cardId, new Set());
+      importers.get(dep.cardId).add(card.id);
+    }
   }
   rebuildErrorIndex();
 }
@@ -312,6 +330,10 @@ function render() {
   if (!lanes.size && !hits) treeEl.appendChild(el("div", "empty", "Nenhum card ou arquivo encontrado para esse filtro."));
   layoutStage();
   applyRuntimeClasses();
+  if (mode === "graph") {
+    ensureGraphCard();
+    renderGraph();
+  }
 }
 
 /* ── Overlay: árvore de arquivos + dependências ────────────────────── */
@@ -435,6 +457,12 @@ document.addEventListener("keydown", (event) => {
 });
 $("open-root").addEventListener("click", () => currentCard?.rootFile && openFile(currentCard.rootFile));
 $("reveal-dir").addEventListener("click", () => currentCard && send({ type: "reveal", file: currentCard.dir }));
+$("view-graph").addEventListener("click", () => {
+  if (!currentCard) return;
+  const id = currentCard.id;
+  closeCard();
+  showGraphCard(id);
+});
 
 /* ── Runtime: rota atual, erros e destaques (fases 2 e 3) ───────────── */
 
@@ -513,11 +541,16 @@ function applyRuntimeClasses() {
   renderTrail();
   renderClicks();
   if (mode === "errors") renderErrorsView();
+  if (mode === "graph") graphRuntimeClasses();
 }
 
 function focusCard(id) {
   const card = cardsById.get(id);
   if (!card) return;
+  if (mode === "graph") {
+    showGraphCard(id);
+    return;
+  }
   if (mode !== "map") setMode("map");
   if (isLaneCollapsed(card.lane, Boolean(query.trim()))) {
     laneState[card.lane] = false;
@@ -778,12 +811,17 @@ function removeErrors(ids) {
 
 function setMode(next) {
   mode = next;
+  save();
   for (const tab of $("mode-tabs").querySelectorAll(".view-tab")) tab.classList.toggle("active", tab.dataset.mode === mode);
   treeWrapEl.classList.toggle("hidden", mode !== "map");
   errorsWrapEl.classList.toggle("hidden", mode !== "errors");
-  roleTabsEl.classList.toggle("hidden", mode !== "map");
+  graphWrapEl.classList.toggle("hidden", mode !== "graph");
+  roleTabsEl.classList.toggle("hidden", mode === "errors");
   if (mode === "errors") renderErrorsView();
-  else layoutStage();
+  else if (mode === "graph") {
+    ensureGraphCard();
+    renderGraph();
+  } else layoutStage();
 }
 
 function setRtStatus(status) {
@@ -813,6 +851,7 @@ function onRoute(route, nextTrail) {
   currentIds = new Set(route.cardIds);
   applyRuntimeClasses();
   if (followRouteEl.checked && route.cardIds[0]) focusCard(route.cardIds[0]);
+  else if (mode === "graph") graphRuntimeClasses();
 }
 
 function addError(error) {
@@ -821,6 +860,359 @@ function addError(error) {
   rebuildErrorIndex();
   applyRuntimeClasses();
   if (currentCard) openCard(currentCard.id);
+}
+
+/* ── Grafo: rotas → card → dependências → donos ─────────────────────── */
+
+const GRAPH_WIDTH = 1120;
+const GRAPH_MAX_ROWS = 9;
+const GRAPH_NODE_H = 46; // igual ao .gnode no CSS
+const GRAPH_GAP = 12;
+const SVG_NS = "http://www.w3.org/2000/svg";
+const depRank = (category) => {
+  const i = DEP_ORDER.indexOf(category);
+  return i < 0 ? DEP_ORDER.length : i;
+};
+
+function ensureGraphCard() {
+  if (!index) return;
+  const list = matchingCards();
+  if (graphCardId && list.some((card) => card.id === graphCardId)) return;
+  const current = list.find((card) => currentIds.has(card.id));
+  const next = current || list[0] || null;
+  graphCardId = next ? next.id : null;
+  graphRouteKey = null;
+  graphDepFile = null;
+}
+
+function showGraphCard(id) {
+  if (!cardsById.has(id)) return;
+  graphCardId = id;
+  graphRouteKey = null;
+  graphDepFile = null;
+  if (mode !== "graph") setMode("graph");
+  else renderGraph();
+}
+
+function stepGraph(delta) {
+  const list = matchingCards();
+  if (!list.length) return;
+  const at = list.findIndex((card) => card.id === graphCardId);
+  const next = list[(at + delta + list.length) % list.length];
+  showGraphCard(next.id);
+}
+
+// Uma amostra de cada categoria (hooks, api, services…) para o grafo não virar só "hooks".
+function graphDeps(card) {
+  const groups = new Map();
+  for (const dep of card.deps) {
+    if (!groups.has(dep.category)) groups.set(dep.category, []);
+    groups.get(dep.category).push(dep);
+  }
+  for (const list of groups.values()) list.sort((a, b) => a.depth - b.depth || a.file.localeCompare(b.file));
+  const order = [...groups.keys()].sort((a, b) => depRank(a) - depRank(b));
+  const picked = [];
+  for (let round = 0; picked.length < GRAPH_MAX_ROWS; round++) {
+    let any = false;
+    for (const name of order) {
+      const dep = groups.get(name)[round];
+      if (!dep) continue;
+      any = true;
+      if (picked.length < GRAPH_MAX_ROWS) picked.push(dep);
+    }
+    if (!any) break;
+  }
+  picked.sort((a, b) => depRank(a.category) - depRank(b.category) || a.depth - b.depth || a.file.localeCompare(b.file));
+  return { picked, more: card.deps.length - picked.length };
+}
+
+// Quem chega no card: as rotas dele ou, nos compartilhados, os cards que o importam.
+function graphSources(card) {
+  if (card.routes.length) {
+    const items = card.routes.map((route) => ({
+      key: `${route.routeFile}|${route.routePath || route.routeKey}`,
+      title: route.routePath || (route.routeKey ? `ROUTE.${route.routeKey}` : "(rota)"),
+      sub: baseName(route.routeFile),
+      file: route.routeFile,
+    }));
+    return { label: "ROTAS", items: items.slice(0, GRAPH_MAX_ROWS), more: Math.max(0, items.length - GRAPH_MAX_ROWS) };
+  }
+  const ids = [...(importers.get(card.id) || [])].filter((id) => cardsById.has(id)).sort((a, b) => cardName(a).localeCompare(cardName(b)));
+  const items = ids.map((id) => ({ key: id, title: cardName(id), sub: cardsById.get(id).role, cardId: id }));
+  return { label: "USADO POR", items: items.slice(0, GRAPH_MAX_ROWS), more: Math.max(0, items.length - GRAPH_MAX_ROWS) };
+}
+
+// index.js sozinho não diz nada: prefixa com a pasta (api/student/index.js → student/index.js).
+function graphFileLabel(file) {
+  const name = baseName(file);
+  if (!/^index.[jt]sx?$/.test(name)) return name;
+  const parent = baseName(dirName(file));
+  return parent ? `${parent}/${name}` : name;
+}
+
+function graphOwner(dep, card) {
+  if (dep.cardId && dep.cardId !== card.id && cardsById.has(dep.cardId)) {
+    const owner = cardsById.get(dep.cardId);
+    return { title: owner.name, sub: `card · ${owner.role}`, cardId: owner.id, tip: owner.dir };
+  }
+  const dir = dirName(dep.file);
+  return { title: dir.split("/").slice(-2).join("/") || dep.file, sub: "pasta", dir, tip: dir };
+}
+
+function gnode(title, sub, { cls = "", tip = "", portIn = false, portOut = false } = {}) {
+  const node = el("div", `gnode${cls ? ` ${cls}` : ""}`);
+  node.appendChild(el("div", "gtitle", title));
+  if (sub) node.appendChild(el("div", "gsub", sub));
+  if (portIn) node.appendChild(el("span", "gport in"));
+  if (portOut) node.appendChild(el("span", "gport out"));
+  if (tip) node.title = tip;
+  return node;
+}
+
+function gcol(label) {
+  const col = el("div", "g-col");
+  col.appendChild(el("div", "g-col-label", label));
+  const body = el("div", "g-col-body");
+  col.appendChild(body);
+  return { col, body };
+}
+
+const rowsHeight = (rows) => (rows > 0 ? rows * GRAPH_NODE_H + (rows - 1) * GRAPH_GAP : 0);
+
+function spacer(height) {
+  const box = el("div", "g-spacer");
+  box.style.height = `${Math.max(0, height)}px`;
+  return box;
+}
+
+function renderGraph() {
+  graphStageEl.textContent = "";
+  if (!index) {
+    graphStageEl.appendChild(el("div", "empty", "Indexando o proz-frontend…"));
+    fitGraph();
+    return;
+  }
+  const card = cardsById.get(graphCardId);
+  if (!card) {
+    graphStageEl.appendChild(el("div", "empty", "Nenhum card encontrado para esse filtro."));
+    fitGraph();
+    return;
+  }
+
+  const list = matchingCards();
+  const at = list.findIndex((c) => c.id === card.id);
+  const sources = graphSources(card);
+  const { picked, more } = graphDeps(card);
+  if (!sources.items.some((item) => item.key === graphRouteKey)) graphRouteKey = sources.items[0] ? sources.items[0].key : null;
+  if (!picked.some((dep) => dep.file === graphDepFile)) graphDepFile = picked[0] ? picked[0].file : null;
+
+  // cabeçalho
+  const head = el("div", "g-head");
+  head.appendChild(el("span", "g-pill", card.lane.toUpperCase()));
+  head.appendChild(el("h2", "g-title", `Camada de componentes · ${card.name}`));
+  const nav = el("div", "g-nav");
+  const prev = el("button", "g-step", "‹");
+  prev.type = "button";
+  prev.title = "Card anterior";
+  prev.addEventListener("click", () => stepGraph(-1));
+  const next = el("button", "g-step", "›");
+  next.type = "button";
+  next.title = "Próximo card";
+  next.addEventListener("click", () => stepGraph(1));
+  nav.appendChild(prev);
+  nav.appendChild(el("span", "g-count", `card ${at + 1 || "–"}/${list.length}`));
+  nav.appendChild(next);
+  head.appendChild(nav);
+  graphStageEl.appendChild(head);
+
+  // colunas
+  const srcRows = sources.items.length + (sources.more ? 1 : 0) || 1;
+  const depRows = picked.length + (more > 0 ? 1 : 0) || 1;
+  const maxHeight = rowsHeight(Math.max(srcRows, depRows));
+
+  const cols = el("div", "g-cols");
+  const left = gcol(sources.label);
+  const center = gcol("CARD");
+  const deps = gcol("DEPENDÊNCIAS");
+  const owners = gcol("DONOS");
+
+  left.body.appendChild(spacer((maxHeight - rowsHeight(srcRows)) / 2));
+  const sourceNodes = [];
+  if (!sources.items.length) {
+    left.body.appendChild(gnode("sem rota", "nenhum import encontrado", { cls: "dim" }));
+  }
+  for (const item of sources.items) {
+    const selected = item.key === graphRouteKey;
+    const node = gnode(item.title, item.sub, { cls: selected ? "sel" : "", tip: item.file || cardsById.get(item.cardId).dir, portOut: true });
+    node.dataset.key = item.key;
+    node.addEventListener("click", () => {
+      if (item.cardId) {
+        showGraphCard(item.cardId);
+        return;
+      }
+      graphRouteKey = item.key;
+      renderGraph();
+      openFile(item.file);
+    });
+    left.body.appendChild(node);
+    sourceNodes.push({ node, selected });
+  }
+  if (sources.more) left.body.appendChild(gnode(`+${sources.more} ${sources.label === "ROTAS" ? "rotas" : "cards"}`, "abrir detalhes do card", { cls: "dim more" }));
+  if (sources.more) left.body.lastChild.addEventListener("click", () => openCard(card.id));
+
+  center.body.appendChild(spacer((maxHeight - GRAPH_NODE_H) / 2));
+  const cardNode = gnode(card.name, card.dir.replace(/^components\//, ""), { cls: "g-card", tip: `${card.dir}\nClique para ver os arquivos`, portIn: true, portOut: true });
+  cardNode.addEventListener("click", () => openCard(card.id));
+  center.body.appendChild(cardNode);
+  const panel = el("div", "g-panel");
+  panel.appendChild(el("div", "g-panel-label", "RESUMO"));
+  panel.appendChild(el("div", "g-panel-title", "Como se conectam"));
+  const facts = [
+    ["Tipo", card.kind === "route" ? "rota" : "compartilhado"],
+    ["Papel", card.role],
+    ["Arquivos", String(card.fileCount)],
+    ["Dependências", String(card.deps.length)],
+    [card.routes.length ? "Rotas" : "Usado por", String(card.routes.length || (importers.get(card.id) || new Set()).size)],
+  ];
+  for (const [label, value] of facts) {
+    const row = el("div", "g-fact");
+    row.appendChild(el("span", "g-fact-label", label));
+    row.appendChild(el("span", "g-fact-value", value));
+    panel.appendChild(row);
+  }
+  center.body.appendChild(panel);
+
+  deps.body.appendChild(spacer((maxHeight - rowsHeight(depRows)) / 2));
+  owners.body.appendChild(spacer((maxHeight - rowsHeight(depRows)) / 2));
+  const depNodes = [];
+  if (!picked.length) deps.body.appendChild(gnode("sem dependências", "nada resolvido em src/", { cls: "dim" }));
+  for (const dep of picked) {
+    const selected = dep.file === graphDepFile;
+    const sub = dep.depth > 1 ? `${dep.category} · via ${dep.depth - 1}` : dep.category;
+    const node = gnode(graphFileLabel(dep.file), sub, { cls: selected ? "sel" : "", tip: dep.file, portIn: true, portOut: true });
+    node.dataset.file = dep.file;
+    node.addEventListener("click", () => {
+      graphDepFile = dep.file;
+      renderGraph();
+      openFile(dep.file);
+    });
+    deps.body.appendChild(node);
+
+    const owner = graphOwner(dep, card);
+    const ownerNode = gnode(owner.title, owner.sub, { cls: selected ? "sel" : "", tip: owner.tip, portIn: true, portOut: true });
+    ownerNode.addEventListener("click", () => {
+      if (owner.cardId) showGraphCard(owner.cardId);
+      else send({ type: "reveal", file: owner.dir });
+    });
+    owners.body.appendChild(ownerNode);
+    depNodes.push({ node, ownerNode, selected, ownerKey: owner.cardId || owner.dir });
+  }
+  if (more > 0) {
+    const moreNode = gnode(`+${more} dependências`, "ver todas no card", { cls: "dim more" });
+    moreNode.addEventListener("click", () => openCard(card.id));
+    deps.body.appendChild(moreNode);
+  }
+
+  for (const c of [left, center, deps, owners]) cols.appendChild(c.col);
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "g-lines");
+  cols.insertBefore(svg, cols.firstChild);
+  graphStageEl.appendChild(cols);
+
+  const foot = el("div", "g-foot");
+  foot.appendChild(el("span", "g-foot-line"));
+  foot.appendChild(el("span", "g-foot-text", "src-map · proz-frontend"));
+  foot.appendChild(el("span", "g-foot-line"));
+  graphStageEl.appendChild(foot);
+
+  drawGraphLines(cols, svg, { sourceNodes, cardNode, depNodes });
+  graphRuntimeClasses();
+  fitGraph();
+}
+
+function drawGraphLines(cols, svg, { sourceNodes, cardNode, depNodes }) {
+  const box = cols.getBoundingClientRect();
+  const k = box.width / cols.offsetWidth || 1;
+  svg.setAttribute("width", String(cols.offsetWidth));
+  svg.setAttribute("height", String(cols.offsetHeight));
+  const port = (node, side) => {
+    const r = node.querySelector(`.gport.${side}`).getBoundingClientRect();
+    return { x: (r.left + r.width / 2 - box.left) / k, y: (r.top + r.height / 2 - box.top) / k };
+  };
+  const curve = (a, b) => {
+    const mx = (a.x + b.x) / 2;
+    return `M ${a.x} ${a.y} C ${mx} ${a.y}, ${mx} ${b.y}, ${b.x} ${b.y}`;
+  };
+  const add = (d, cls) => {
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("class", cls);
+    svg.appendChild(path);
+  };
+
+  const cardIn = port(cardNode, "in");
+  const cardOut = port(cardNode, "out");
+  const hot = [];
+  for (const { node, selected } of sourceNodes) {
+    const d = curve(port(node, "out"), cardIn);
+    if (selected) hot.push(d);
+    else add(d, "g-line");
+  }
+  for (const { node, ownerNode, selected } of depNodes) {
+    const out = port(node, "out");
+    const d = curve(cardOut, port(node, "in"));
+    if (selected) hot.push(d);
+    else add(d, "g-line");
+    add(`M ${out.x} ${out.y} L ${port(ownerNode, "in").x} ${out.y}`, selected ? "g-line hot" : "g-line dashed");
+  }
+  for (const d of hot) add(d, "g-line hot");
+
+  // arco verde na borda direita: liga o dono selecionado aos outros donos iguais (mesma pasta ou mesmo card)
+  const chosen = depNodes.find((entry) => entry.selected);
+  if (chosen) {
+    const from = port(chosen.ownerNode, "out");
+    for (const entry of depNodes) {
+      if (entry === chosen || entry.ownerKey !== chosen.ownerKey) continue;
+      const to = port(entry.ownerNode, "out");
+      const bulge = 22 + Math.abs(to.y - from.y) * 0.04;
+      add(`M ${from.x} ${from.y} C ${from.x + bulge} ${from.y}, ${to.x + bulge} ${to.y}, ${to.x} ${to.y}`, "g-line hot");
+      const end = document.createElementNS(SVG_NS, "circle");
+      end.setAttribute("cx", String(to.x));
+      end.setAttribute("cy", String(to.y));
+      end.setAttribute("r", "4");
+      end.setAttribute("class", "g-arc-end");
+      svg.appendChild(end);
+    }
+  }
+
+  // nó de junção no meio do caminho destacado (card → dependência selecionada)
+  if (chosen) {
+    const target = port(chosen.node, "in");
+    const dot = document.createElementNS(SVG_NS, "circle");
+    dot.setAttribute("cx", String((cardOut.x + target.x) / 2));
+    dot.setAttribute("cy", String((cardOut.y + target.y) / 2));
+    dot.setAttribute("r", "5");
+    dot.setAttribute("class", "g-junction");
+    svg.appendChild(dot);
+  }
+}
+
+function graphRuntimeClasses() {
+  const node = graphStageEl.querySelector(".g-card");
+  if (!node || !graphCardId) return;
+  const entry = cardErr.get(graphCardId);
+  const strong = Boolean(entry && entry.strong.length);
+  node.classList.toggle("in-use", currentIds.has(graphCardId) && !strong);
+  node.classList.toggle("error", strong);
+}
+
+function fitGraph() {
+  const padding = Number.parseFloat(getComputedStyle(graphWrapEl).paddingLeft) || 0;
+  const scale = Math.max(0.5, Math.min(1.5, (graphWrapEl.clientWidth - padding * 2) / GRAPH_WIDTH));
+  graphStageEl.style.width = `${GRAPH_WIDTH}px`;
+  graphStageEl.style.transform = `scale(${scale})`;
+  graphScalerEl.style.width = `${GRAPH_WIDTH * scale}px`;
+  graphScalerEl.style.height = `${graphStageEl.offsetHeight * scale}px`;
 }
 
 /* ── Controles do cabeçalho e mensagens da extensão ────────────────── */
@@ -939,4 +1331,5 @@ if (typeof saved.zoomScale === "number") zoomScale = Math.max(0.4, Math.min(2, s
 Object.assign(laneState, saved.laneState || {});
 
 render();
+setMode(["map", "graph", "errors"].includes(saved.mode) ? saved.mode : "graph"); // o Grafo é a tela inicial
 send({ type: "ready" });

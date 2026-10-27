@@ -15,6 +15,7 @@
       <input class="search" id="search" type="search" placeholder="Buscar componente, rota ou arquivo" autocomplete="off" spellcheck="false" />
       <div class="view-tabs" id="mode-tabs">
         <button class="view-tab active" data-mode="map">Mapa</button>
+        <button class="view-tab" data-mode="graph">Grafo</button>
         <button class="view-tab" data-mode="errors" id="errors-tab">Erros</button>
       </div>
       <div class="view-tabs" id="role-tabs"></div>
@@ -43,6 +44,7 @@
     <div id="trail" class="trail hidden" aria-label="Últimas rotas visitadas"></div>
     <div id="clicks" class="clicks hidden" aria-label="Últimos elementos clicados no sistema"></div>
     <div id="errors-wrap" class="hidden"></div>
+    <div id="graph-wrap" class="hidden"><div id="graph-scaler"><div id="graph-stage"></div></div></div>
     <div id="tree-wrap">
       <div class="canvas-controls" aria-label="Controles de zoom do mapa">
         <button id="zoom-reset" type="button" title="Redefinir zoom">100%</button>
@@ -61,6 +63,7 @@
       <div class="details-actions">
         <button id="open-root" type="button">Abrir componente</button>
         <button id="reveal-dir" type="button">Revelar pasta</button>
+        <button id="view-graph" type="button">Ver no grafo</button>
       </div>
       <div id="details-body"></div>
       <button class="close" id="details-close">Fechar</button>
