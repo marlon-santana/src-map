@@ -7,6 +7,7 @@ const vscode = require("vscode");
 const { RuntimeMonitor, probeUrl } = require("./src/runtime");
 const { createRouteMatcher } = require("./src/routematch");
 const { sanitizePath } = require("./src/stack");
+const { detectProfile, isReactProject } = require("./src/project");
 
 const VIEW_TYPE = "srcMap.dashboard";
 
@@ -25,6 +26,7 @@ let monitor = null;
 let monitorContext = null;
 let matcher = null;
 let dirToCard = new Map();
+let fileToCard = new Map();
 let rtStatus = { status: "disconnected", tabs: 0, message: "" };
 let trail = [];
 let errors = [];
@@ -35,18 +37,97 @@ const currentByTab = new Map(); // tabId -> { pattern, cardIds }
 const mountedByTab = new Map(); // tabId -> Set(cardId)
 let mountedInfo = { hasDebugSource: null, fibers: 0 };
 
-function hasProjectLayout(dir) {
-  return fs.existsSync(path.join(dir, "src", "components", "pages")) && fs.existsSync(path.join(dir, "package.json"));
-}
+const hasPackageJson = (dir) => Boolean(dir) && fs.existsSync(path.join(dir, "package.json"));
 
-function detectProjectRoot() {
-  const configured = vscode.workspace.getConfiguration("srcMap").get("projectRoot");
-  if (configured && hasProjectLayout(configured)) return configured;
-  if (process.env.SRC_MAP_PROJECT_ROOT && hasProjectLayout(process.env.SRC_MAP_PROJECT_ROOT)) return process.env.SRC_MAP_PROJECT_ROOT;
-  for (const folder of vscode.workspace.workspaceFolders || []) {
-    if (hasProjectLayout(folder.uri.fsPath)) return folder.uri.fsPath;
+const CHOSEN_KEY = "srcMap.chosenProjectRoot";
+let extContext = null;
+
+// package.json mais próximo subindo a partir de um arquivo (fora de node_modules).
+function packageRootOf(file) {
+  let dir = path.dirname(file);
+  for (let i = 0; i < 30; i++) {
+    if (/[\\/]node_modules([\\/]|$)/.test(dir)) return null;
+    if (hasPackageJson(dir)) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
   }
   return null;
+}
+
+function candidateRoots() {
+  const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath).filter(hasPackageJson);
+  return [...folders.filter(isReactProject), ...folders.filter((f) => !isReactProject(f))];
+}
+
+// Ordem: srcMap.projectRoot > SRC_MAP_PROJECT_ROOT > projeto escolhido em "src-map: Escolher projeto" (por janela)
+// > projeto do arquivo aberto no editor > primeira pasta do workspace com package.json (preferindo React).
+function detectProjectRoot() {
+  const configured = vscode.workspace.getConfiguration("srcMap").get("projectRoot");
+  if (configured && hasPackageJson(configured)) return configured;
+  if (process.env.SRC_MAP_PROJECT_ROOT && hasPackageJson(process.env.SRC_MAP_PROJECT_ROOT)) return process.env.SRC_MAP_PROJECT_ROOT;
+  const chosen = extContext?.workspaceState.get(CHOSEN_KEY);
+  if (chosen && hasPackageJson(chosen)) return chosen;
+  const active = vscode.window.activeTextEditor?.document;
+  if (active && active.uri.scheme === "file") {
+    const fromEditor = packageRootOf(active.uri.fsPath);
+    if (fromEditor) return fromEditor;
+  }
+  return candidateRoots()[0] || null;
+}
+
+function resetRuntimeState() {
+  monitor?.stop();
+  monitor?.removeAllListeners();
+  monitor = null;
+  trail = [];
+  errors = [];
+  clicks = [];
+  currentByTab.clear();
+  mountedByTab.clear();
+  post(runtimeSnapshot());
+}
+
+async function selectProject(context) {
+  const current = lastIndex?.root;
+  const items = candidateRoots().map((root) => ({ label: path.basename(root), description: root, root, picked: root === current }));
+  items.push({ label: "$(folder-opened) Escolher outra pasta…", description: "qualquer pasta com package.json", browse: true });
+  const pick = await vscode.window.showQuickPick(items, { title: "src-map: qual projeto mapear?", placeHolder: current ? `atual: ${current}` : "" });
+  if (!pick) return;
+  let root = pick.root;
+  if (pick.browse) {
+    const uris = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, canSelectMany: false, openLabel: "Mapear esta pasta" });
+    if (!uris || !uris.length) return;
+    root = uris[0].fsPath;
+  }
+  if (!hasPackageJson(root)) {
+    vscode.window.showWarningMessage(`src-map: ${root} não tem package.json.`);
+    return;
+  }
+  if (vscode.workspace.getConfiguration("srcMap").get("projectRoot")) {
+    vscode.window.showWarningMessage("src-map: a configuração srcMap.projectRoot está definida e tem prioridade; apague-a para usar o projeto escolhido.");
+  }
+  await context.workspaceState.update(CHOSEN_KEY, root);
+  if (root !== current) {
+    resetRuntimeState();
+    lastIndex = null;
+  }
+  if (panel) reindex(context);
+  else openPanel(context);
+}
+
+function settingsOverrides() {
+  const config = vscode.workspace.getConfiguration("srcMap");
+  const list = (key) => (Array.isArray(config.get(key)) ? config.get(key) : []);
+  return {
+    srcDir: config.get("srcDir") || "",
+    appUrl: config.get("appUrl") || "",
+    devCommand: config.get("devCommand") || "",
+    aliases: config.get("aliases") || {},
+    sharedDirs: list("sharedDirs"),
+    infraPaths: list("infraPaths"),
+    laneOrder: list("laneOrder"),
+  };
 }
 
 function getWorker(context) {
@@ -62,7 +143,7 @@ function getWorker(context) {
   return worker;
 }
 
-function runIndex(context, srcDir) {
+function runIndex(context, srcDir, profile) {
   return new Promise((resolve, reject) => {
     const id = ++requestId;
     const w = getWorker(context);
@@ -79,7 +160,7 @@ function runIndex(context, srcDir) {
     };
     w.on("message", onMessage);
     w.once("error", onError);
-    w.postMessage({ type: "index", id, srcDir });
+    w.postMessage({ type: "index", id, srcDir, profile });
   });
 }
 
@@ -88,25 +169,40 @@ async function reindex(context) {
   if (!root) {
     panel?.webview.postMessage({
       type: "failed",
-      message: "proz-frontend não encontrado: abra a pasta no VS Code ou defina srcMap.projectRoot",
+      message: "projeto não encontrado: abra no VS Code a pasta do projeto (com package.json) ou defina srcMap.projectRoot",
     });
     return;
   }
   panel?.webview.postMessage({ type: "indexing" });
   try {
-    lastIndex = { root, ...(await runIndex(context, path.join(root, "src"))) };
+    const profile = detectProfile(root, settingsOverrides());
+    const srcRel = path.relative(root, profile.srcDir).split(path.sep).join("/");
+    const index = await runIndex(context, profile.srcDir, profile);
+    lastIndex = {
+      root,
+      srcDir: profile.srcDir,
+      srcLabel: srcRel ? `${srcRel}/` : "",
+      project: { name: profile.name, framework: profile.framework, appUrl: profile.appUrl, devCommand: profile.devCommand },
+      appUrlCandidates: profile.appUrlCandidates,
+      ...index,
+    };
     rebuildLookups();
     panel?.webview.postMessage({ type: "index", payload: lastIndex });
-    watchSources(context, root);
+    watchSources(context, profile.srcDir);
   } catch (error) {
     panel?.webview.postMessage({ type: "failed", message: `falha ao indexar: ${error.message}` });
   }
 }
 
-function watchSources(context, root) {
-  if (watcher) return;
-  watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(path.join(root, "src"), "**/*"));
-  const schedule = () => {
+const IGNORED_CHANGE = /[\\/](node_modules|\.git|build|dist|out|coverage|\.next|\.expo)[\\/]/;
+
+function watchSources(context, srcDir) {
+  if (watcher && watcher.srcDir === srcDir) return;
+  watcher?.dispose();
+  watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(srcDir, "**/*"));
+  watcher.srcDir = srcDir;
+  const schedule = (uri) => {
+    if (uri && IGNORED_CHANGE.test(uri.fsPath)) return;
     clearTimeout(watchTimer);
     watchTimer = setTimeout(() => {
       if (panel) reindex(context);
@@ -118,10 +214,10 @@ function watchSources(context, root) {
   context.subscriptions.push(watcher);
 }
 
-// Só abre arquivos dentro de <root>/src: a mensagem vem do webview.
+// Só abre arquivos dentro da pasta de código do projeto: a mensagem vem do webview.
 function resolveInsideSrc(rel) {
   if (!lastIndex || typeof rel !== "string") return null;
-  const srcDir = path.join(lastIndex.root, "src");
+  const srcDir = lastIndex.srcDir;
   const abs = path.resolve(srcDir, rel);
   if (abs !== srcDir && !abs.startsWith(srcDir + path.sep)) return null;
   return fs.existsSync(abs) ? abs : null;
@@ -151,10 +247,16 @@ function post(message) {
 
 function rebuildLookups() {
   matcher = createRouteMatcher(lastIndex.cards);
-  dirToCard = new Map(lastIndex.cards.map((card) => [card.dir, card.id]));
+  dirToCard = new Map(lastIndex.cards.filter((card) => !card.file).map((card) => [card.dir, card.id]));
+  fileToCard = new Map();
+  for (const card of lastIndex.cards) {
+    if (!card.file) continue;
+    for (const node of card.tree) if (node.type === "file") fileToCard.set(node.path, card.id);
+  }
 }
 
 function cardIdOfFile(rel) {
+  if (fileToCard.has(rel)) return fileToCard.get(rel);
   let dir = path.posix.dirname(rel);
   while (dir && dir !== ".") {
     if (dirToCard.has(dir)) return dirToCard.get(dir);
@@ -181,19 +283,32 @@ function runtimeSnapshot() {
 function appConfig() {
   const config = vscode.workspace.getConfiguration("srcMap");
   return {
-    appUrl: config.get("appUrl") || "http://localhost:4000",
+    appUrl: config.get("appUrl") || lastIndex?.project?.appUrl || "http://localhost:3000",
     debugPort: config.get("debugPort") || 9222,
     chromePath: config.get("chromePath") || "",
   };
 }
 
+// Sem srcMap.appUrl: a primeira URL candidata (porta do .env, do script, do vite.config ou padrão do framework)
+// que responder; se nenhuma responder, a primeira.
+async function resolveAppUrl() {
+  const configured = vscode.workspace.getConfiguration("srcMap").get("appUrl");
+  if (configured) return configured;
+  const candidates = lastIndex?.appUrlCandidates?.length ? lastIndex.appUrlCandidates : [appConfig().appUrl];
+  for (const url of candidates) if (await probeUrl(url, 800)) return url;
+  return candidates[0];
+}
+
 async function ensureMonitor(context) {
   if (!lastIndex) await reindex(context);
-  if (!lastIndex) throw new Error("índice indisponível: não foi possível localizar o proz-frontend");
-  if (monitor) return monitor;
-  const { appUrl, debugPort } = appConfig();
+  if (!lastIndex) throw new Error("índice indisponível: não foi possível localizar o projeto");
+  const appUrl = await resolveAppUrl();
+  if (monitor && monitor.appUrl === appUrl) return monitor;
+  monitor?.stop();
+  monitor?.removeAllListeners();
+  const { debugPort } = appConfig();
   monitorContext = context;
-  monitor = new RuntimeMonitor({ appUrl, debugPort, getSrcDir: () => (lastIndex ? path.join(lastIndex.root, "src") : null) });
+  monitor = new RuntimeMonitor({ appUrl, debugPort, getSrcDir: () => lastIndex?.srcDir || null, getInfra: () => lastIndex?.infra || [] });
 
   monitor.on("status", (status) => {
     rtStatus = status;
@@ -276,22 +391,24 @@ async function ensureMonitor(context) {
 
 async function waitForDevServer(appUrl) {
   if (await probeUrl(appUrl)) return;
+  const command = vscode.workspace.getConfiguration("srcMap").get("devCommand") || lastIndex.project?.devCommand;
+  if (!command) throw new Error(`nada responde em ${appUrl} e o package.json não tem script "dev" nem "start": defina srcMap.devCommand ou suba o app e use Anexar`);
   // BROWSER=none: o CRA não abre o navegador padrão do sistema; quem abre a aba é o Chrome do launch().
-  const terminal = vscode.window.createTerminal({ name: "src-map: npm start", cwd: lastIndex.root, env: { BROWSER: "none" } });
+  const terminal = vscode.window.createTerminal({ name: `src-map: ${command}`, cwd: lastIndex.root, env: { BROWSER: "none" } });
   terminal.show(true);
-  terminal.sendText("npm start");
+  terminal.sendText(command);
   for (let i = 0; i < 90; i++) {
-    post({ type: "runtime", status: { status: "starting", tabs: 0, message: `aguardando o dev server (npm start) — ${i * 2}s` } });
+    post({ type: "runtime", status: { status: "starting", tabs: 0, message: `aguardando o dev server (${command}) em ${appUrl} — ${i * 2}s` } });
     await new Promise((resolve) => setTimeout(resolve, 2000));
     if (await probeUrl(appUrl)) return;
   }
-  throw new Error(`o dev server não respondeu em ${appUrl} (confira o terminal "src-map: npm start")`);
+  throw new Error(`o dev server não respondeu em ${appUrl} (confira o terminal "src-map: ${command}" ou ajuste srcMap.appUrl)`);
 }
 
 async function launchRuntime(context) {
   const mon = await ensureMonitor(context);
-  const { appUrl, chromePath } = appConfig();
-  await waitForDevServer(appUrl);
+  const { chromePath } = appConfig();
+  await waitForDevServer(mon.appUrl);
   await mon.launch({ chromePath, profileDir: path.join(context.globalStorageUri.fsPath, "chrome-profile") });
 }
 
@@ -376,6 +493,8 @@ function openPanel(context) {
       clicks = [];
     } else if (message?.type === "resetMap") {
       resetMap();
+    } else if (message?.type === "selectProject") {
+      selectProject(context);
     } else if (message?.type === "reindex") {
       reindex(context);
     } else if (message?.type === "open") {
@@ -392,6 +511,7 @@ function openPanel(context) {
 }
 
 function activate(context) {
+  extContext = context;
   context.subscriptions.push(
     vscode.commands.registerCommand("srcMap.open", () => openPanel(context)),
     vscode.commands.registerCommand("srcMap.reindex", () => {
@@ -402,6 +522,7 @@ function activate(context) {
       openPanel(context);
       launchRuntime(context).catch(runtimeFailure);
     }),
+    vscode.commands.registerCommand("srcMap.selectProject", () => selectProject(context)),
     vscode.commands.registerCommand("srcMap.attach", () => {
       openPanel(context);
       attachRuntime(context).catch(runtimeFailure);
@@ -409,6 +530,17 @@ function activate(context) {
     vscode.window.registerTreeDataProvider("srcMap.dashboardView", {
       getChildren: () => [],
       getTreeItem: (item) => item,
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (!event.affectsConfiguration("srcMap")) return;
+      if (event.affectsConfiguration("srcMap.appUrl") || event.affectsConfiguration("srcMap.debugPort")) {
+        monitor?.stop();
+        monitor = null;
+      }
+      if (panel) reindex(context);
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (panel) reindex(context);
     }),
     new vscode.Disposable(() => {
       clearTimeout(watchTimer);

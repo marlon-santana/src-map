@@ -8,7 +8,7 @@ const { buildIndex } = require("./indexer");
 parentPort.on("message", (message) => {
   if (message.type !== "index") return;
   try {
-    parentPort.postMessage({ type: "index", id: message.id, index: buildIndex(message.srcDir) });
+    parentPort.postMessage({ type: "index", id: message.id, index: buildIndex(message.srcDir, message.profile) });
   } catch (error) {
     parentPort.postMessage({ type: "failed", id: message.id, message: error.message });
   }

@@ -3,6 +3,8 @@
 // Teste ponta a ponta do clique: Chrome headless (porta própria, perfil temporário) contra uma página mínima
 // com React 17 em dev e `__source` simulado (o que o babel do CRA injeta). Nada de rede externa nem do app real.
 // Uso: node scripts/e2e-click.js <caminho do proz-frontend>
+// Específico do proz-frontend: usa uma tela e arquivos reais dele como alvo (TOOLBAR_REL/TABLE_REL abaixo).
+// Para outro projeto, troque esses caminhos por um componente clicável do seu app.
 const assert = require("assert");
 const fs = require("fs");
 const http = require("http");

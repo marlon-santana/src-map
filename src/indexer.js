@@ -4,14 +4,23 @@ const fs = require("fs");
 const path = require("path");
 const { createParseCache } = require("./parse");
 const { createResolver } = require("./resolve");
-const { extractRoutes } = require("./routes");
+const { extractRoutes, fileRoutes } = require("./routes");
 
-const JS_RE = /\.(js|jsx|ts|tsx)$/;
+const JS_RE = /\.(js|jsx|ts|tsx|mjs|cjs)$/;
 const SPEC_RE = /\.(spec|test)\.[jt]sx?$/;
-const SHARED_TIERS = ["atoms", "molecules", "organisms", "templates"];
-const LANE_ORDER = ["Admin", "Professor", "Student", "Shared", "PDF", "Outros", "Compartilhados"];
+const STORY_RE = /\.stories\.[jt]sx?$/;
+const INDEX_RE = /(^|\/)index\.[jt]sx?$/;
+const ATOMIC_TIERS = ["atoms", "molecules", "organisms", "templates"];
+const SHARED_NAMES = new Set(["components", "shared", "common", "ui"]);
+const PAGE_ROOTS = new Set(["pages", "views", "screens", "features", "modules", "routes", "app"]);
+const FEATURE_ROOTS = new Set(["features", "modules", "pages", "screens", "views"]);
+const SKIP_DIRS = new Set(["node_modules", "build", "dist", "out", "coverage", "android", "ios", "public", "__snapshots__", "__mocks__"]);
+const SHARED_LANE = "Compartilhados";
+const OTHER_LANE = "Outros";
 const MAX_DEPTH = 4;
 const MAX_DEPS = 150;
+const MAX_FILES = 20000;
+const WRAPPER_MIN_ROUTES = 3;
 
 const parseCache = createParseCache();
 
@@ -19,10 +28,11 @@ function scanFiles(srcDir) {
   const files = [];
   const visit = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+      if (files.length >= MAX_FILES) return;
+      if (entry.name.startsWith(".") || (entry.isDirectory() && SKIP_DIRS.has(entry.name))) continue;
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) visit(abs);
-      else files.push(path.relative(srcDir, abs).split(path.sep).join("/"));
+      else if (entry.isFile()) files.push(path.relative(srcDir, abs).split(path.sep).join("/"));
     }
   };
   visit(srcDir);
@@ -32,41 +42,87 @@ function scanFiles(srcDir) {
 function fileKind(rel) {
   if (SPEC_RE.test(rel)) return "spec";
   if (JS_RE.test(rel)) return "code";
-  if (/\.(css|scss|less)$/.test(rel)) return "style";
-  if (/\.md$/i.test(rel)) return "doc";
+  if (/\.(css|scss|sass|less|styl)$/.test(rel)) return "style";
+  if (/\.mdx?$/i.test(rel)) return "doc";
   return "other";
 }
 
-function depCategory(rel) {
-  if (rel.startsWith("services/hooks/")) return "hooks";
-  if (rel.startsWith("services/api/")) return "api";
-  if (rel.startsWith("services/constants/")) return "constantes";
-  if (rel.startsWith("services/helpers")) return "helpers";
-  if (rel.startsWith("services/")) return "services";
-  if (/^components\/(atoms|molecules|organisms|templates)\//.test(rel)) return "compartilhados";
-  if (rel.startsWith("components/")) return "componentes";
-  if (rel.startsWith("store/") || rel.startsWith("Context/")) return "estado";
+const segmentsOf = (rel) => rel.split("/").slice(0, -1).map((s) => s.toLowerCase());
+
+// Categoria pela convenção de pastas mais comum em projetos React; o que estiver sob uma pasta de
+// compartilhados vira "compartilhados".
+function depCategory(rel, isSharedFile) {
+  const segs = segmentsOf(rel);
+  const base = path.posix.basename(rel);
+  const has = (...names) => segs.some((s) => names.includes(s));
+  if (has("hooks") || /^use[A-Z]/.test(base)) return "hooks";
+  if (has("constants", "constant", "consts", "config", "configs", "enums")) return "constantes";
+  if (has("api", "apis", "endpoints", "requests", "queries", "graphql")) return "api";
+  if (has("helpers", "helper", "utils", "util", "lib", "libs")) return "helpers";
+  if (has("services", "service") || /\.service\.[jt]sx?$/.test(base)) return "services";
+  if (isSharedFile(rel)) return "compartilhados";
+  if (has("store", "stores", "context", "contexts", "redux", "state", "slices", "reducers", "providers")) return "estado";
+  if (has("components", "pages", "views", "screens", "features", "modules", "app") || /\.[jt]sx$/.test(base)) return "componentes";
   return "outros";
 }
 
 // Só seguimos adiante em camadas onde a falha costuma nascer (hook -> service -> http).
 const EXPAND = new Set(["hooks", "api", "services", "componentes"]);
 
-function laneFor(dirRel) {
-  const parts = dirRel.split("/");
-  if (parts[0] === "components" && parts[1] === "pages") {
-    const role = parts[2] || "Outros";
-    return parts.length >= 5 ? `${role} · ${parts[3]}` : role;
+// Encanamento HTTP: não é "quem chamou" num erro HTTP. Config srcMap.infraPaths ou detecção por nome.
+function detectInfra(files, configured) {
+  if (configured && configured.length) return configured.map((p) => p.replace(/^\.?\//, ""));
+  const out = new Set();
+  for (const file of files) {
+    const parts = file.split("/");
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (/^(http|httpClient|http-client|apiClient|api-client|axios)$/i.test(parts[i])) out.add(`${parts.slice(0, i + 1).join("/")}/`);
+    }
+    if (/^(httpClient|http-client|apiClient|api-client|axios(Instance|Client|Config)?|fetcher|request)\.[jt]sx?$/i.test(parts[parts.length - 1])) out.add(file);
   }
-  if (parts[0] === "components" && SHARED_TIERS.includes(parts[1])) return `Compartilhados · ${parts[1]}`;
-  return "Outros";
+  const prefixes = [...out].filter((p) => p.endsWith("/"));
+  return [...out].filter((p) => p.endsWith("/") || !prefixes.some((pre) => p.startsWith(pre))).sort();
 }
 
-function laneRole(lane) {
-  return lane.split(" · ")[0];
+// Pastas de compartilhados: srcMap.sharedDirs; senão as camadas do Atomic Design; senão as pastas
+// components/shared/common/ui mais altas.
+function detectSharedRoots(dirs, configured) {
+  if (configured && configured.length) return configured.map((d) => d.replace(/^\.?\/|\/$/g, "")).filter((d) => dirs.has(d));
+  const atomic = [...dirs].filter((d) => ATOMIC_TIERS.includes(path.posix.basename(d)) && /(^|\/)components$/.test(path.posix.dirname(d)));
+  if (atomic.length) return atomic.sort();
+  const candidates = [...dirs]
+    .filter((d) => SHARED_NAMES.has(path.posix.basename(d).toLowerCase()))
+    .sort((a, b) => a.split("/").length - b.split("/").length);
+  const roots = [];
+  for (const dir of candidates) {
+    if (roots.some((r) => dir.startsWith(`${r}/`))) continue;
+    // components de uma feature (features/x/components) pertence à feature, não é compartilhado
+    if (dir.split("/").slice(0, -1).some((s) => FEATURE_ROOTS.has(s.toLowerCase()))) continue;
+    roots.push(dir);
+  }
+  return roots;
 }
 
-function buildIndex(srcDir) {
+// primeira pasta de páginas do caminho: pages/Admin/Secretary/X -> "Admin · Secretary"; pages/Student/X -> "Student";
+// features/users -> "features"; fora de pasta de páginas -> "Outros".
+function laneFor(dirRel) {
+  const parts = dirRel === "." ? [] : dirRel.split("/");
+  let i = -1;
+  for (let j = 0; j < parts.length; j++) {
+    if (PAGE_ROOTS.has(parts[j].toLowerCase())) {
+      i = j;
+      break;
+    }
+  }
+  if (i === -1) return OTHER_LANE;
+  const rest = parts.slice(i + 1);
+  if (rest.length <= 1) return parts[i]; // features/users, pages/Home.tsx: a faixa é a própria pasta de páginas
+  return rest.length >= 3 ? `${rest[0]} · ${rest[1]}` : rest[0];
+}
+
+const laneRole = (lane) => lane.split(" · ")[0];
+
+function buildIndex(srcDir, profile = {}) {
   const started = Date.now();
   const allFiles = scanFiles(srcDir);
   const fileSet = new Set(allFiles);
@@ -76,25 +132,71 @@ function buildIndex(srcDir) {
     if (!runInfo.has(rel)) runInfo.set(rel, parseCache.get(path.join(srcDir, rel)));
     return runInfo.get(rel);
   };
-  const resolver = createResolver(fileSet, getInfo);
+  const resolver = createResolver(fileSet, getInfo, { ...profile, srcDir });
+
+  const filesByDir = new Map();
+  for (const file of allFiles) {
+    const dir = path.posix.dirname(file);
+    if (!filesByDir.has(dir)) filesByDir.set(dir, []);
+    filesByDir.get(dir).push(file);
+  }
+  const subdirs = new Map();
+  const allDirs = new Set();
+  for (const dir of filesByDir.keys()) {
+    let child = dir;
+    while (child && child !== ".") {
+      allDirs.add(child);
+      const parent = path.posix.dirname(child);
+      if (!subdirs.has(parent)) subdirs.set(parent, new Set());
+      subdirs.get(parent).add(child);
+      child = parent;
+    }
+  }
+
+  const sharedRoots = detectSharedRoots(allDirs, profile.sharedDirs);
+  const isSharedFile = (rel) => sharedRoots.some((root) => rel.startsWith(`${root}/`));
+  const infra = detectInfra(allFiles, profile.infraPaths);
+  const isInfra = (rel) => infra.some((p) => (p.endsWith("/") ? rel.startsWith(p) : rel === p));
 
   // ── 1. Raízes de rota ────────────────────────────────────────────────
-  const routeEntries = extractRoutes({ srcDir, resolver, getInfo });
-  const isComponentRoot = (file) => file.startsWith("components/") && !file.startsWith("components/templates/");
-  const rootsByDir = new Map(); // dir -> { rootFiles:Set, routes:[] }
+  const routeEntries = [...extractRoutes({ srcDir, files: allFiles, resolver, getInfo }), ...fileRoutes({ files: allFiles, profile })];
+  const isRoutingFile = (file) => /(^|\/)(routes|router|routing)\//i.test(file);
+  const isCodeFile = (file) => JS_RE.test(file) && !SPEC_RE.test(file) && !STORY_RE.test(file);
+
+  // Wrappers de layout/autorização (<Private><Page/></Private>, TemplatePrivate…) aparecem junto da página em
+  // várias rotas: não são a tela. Uma raiz que só aparece acompanhada, em ≥ 3 rotas, é descartada.
+  const usage = new Map(); // file -> { total, multi }
+  for (const entry of routeEntries) {
+    const u = usage.get(entry.componentFile) || { total: 0, multi: 0, paths: new Set() };
+    u.total++;
+    if (entry.multi) u.multi++;
+    u.paths.add(entry.routePath || entry.routeKey);
+    usage.set(entry.componentFile, u);
+  }
+  const isWrapper = (file) => {
+    const u = usage.get(file);
+    return Boolean(u && u.paths.size >= WRAPPER_MIN_ROUTES && u.multi === u.total);
+  };
+  // Providers (ThemeProvider, AuthContext…) e templates/layouts envolvem a tela, não são a tela.
+  const isProvider = (file) => /(Provider|Context)(\/index)?\.[jt]sx?$|(^|\/)(contexts?|providers)\//i.test(file);
+  const isComponentRoot = (file) => isCodeFile(file) && !isRoutingFile(file) && !isWrapper(file) && !isProvider(file) && !/(^|\/)templates\//.test(file);
+
+  const rootsByDir = new Map(); // dir -> { rootFiles:Set, routesByFile: Map(file -> routes[]) }
   const addRoot = (file, route) => {
     const dir = path.posix.dirname(file);
-    if (!rootsByDir.has(dir)) rootsByDir.set(dir, { rootFiles: new Set(), routes: [] });
+    if (!rootsByDir.has(dir)) rootsByDir.set(dir, { rootFiles: new Set(), routesByFile: new Map() });
     const entry = rootsByDir.get(dir);
     entry.rootFiles.add(file);
-    if (!entry.routes.some((r) => r.routePath === route.routePath && r.routeKey === route.routeKey && r.routeFile === route.routeFile)) {
-      entry.routes.push({ routePath: route.routePath, routeKey: route.routeKey, routeFile: route.routeFile });
+    if (!entry.routesByFile.has(file)) entry.routesByFile.set(file, []);
+    const routes = entry.routesByFile.get(file);
+    if (!routes.some((r) => r.routePath === route.routePath && r.routeKey === route.routeKey && r.routeFile === route.routeFile)) {
+      routes.push({ routePath: route.routePath, routeKey: route.routeKey, routeFile: route.routeFile });
     }
   };
   for (const entry of routeEntries) {
     if (isComponentRoot(entry.componentFile)) {
       addRoot(entry.componentFile, entry);
-    } else if (entry.componentFile.startsWith("routes/")) {
+    } else if (isRoutingFile(entry.componentFile) && entry.componentFile !== entry.routeFile) {
       // wrapper local (ex.: routes/Component/AlgumaEntry): usa o que ele renderiza
       const info = getInfo(entry.componentFile);
       if (!info) continue;
@@ -110,39 +212,50 @@ function buildIndex(srcDir) {
   // ── 2. Cards ─────────────────────────────────────────────────────────
   const cards = [];
   const cardByDir = new Map();
-  const makeCard = (dir, kind, extra) => {
-    const lane = kind === "shared" ? laneFor(dir) : laneFor(dir);
-    const card = {
-      id: dir,
-      name: path.posix.basename(dir),
-      kind,
-      lane,
-      role: laneRole(lane),
-      dir,
-      routes: [],
-      rootFile: null,
-      ...extra,
-    };
+  const cardByFile = new Map(); // cards de arquivo (várias telas soltas na mesma pasta)
+  const stemFiles = (file) => {
+    const dir = path.posix.dirname(file);
+    const stem = path.posix.basename(file).replace(/\.[^.]+$/, "");
+    return (filesByDir.get(dir) || []).filter((f) => f === file || path.posix.basename(f).startsWith(`${stem}.`));
+  };
+  const sharedLaneOf = (dir) => {
+    const root = sharedRoots.find((r) => dir === r || dir.startsWith(`${r}/`));
+    if (!root) return null;
+    const name = ATOMIC_TIERS.includes(path.posix.basename(root)) || root.split("/").length === 1 ? path.posix.basename(root) : root;
+    return `${SHARED_LANE} · ${name}`;
+  };
+  const makeCard = (dir, kind, extra = {}) => {
+    const lane = extra.lane || sharedLaneOf(dir) || laneFor(dir);
+    const card = { id: extra.file || dir, name: path.posix.basename(extra.file ? extra.file.replace(/\.[^.]+$/, "") : dir), kind, lane, role: laneRole(lane), dir, file: null, routes: [], rootFile: null, ...extra };
+    delete card.lane;
+    card.lane = lane;
     cards.push(card);
-    cardByDir.set(dir, card);
+    if (card.file) for (const f of stemFiles(card.file)) cardByFile.set(f, card);
+    else cardByDir.set(dir, card);
     return card;
   };
 
   for (const [dir, entry] of rootsByDir) {
     const rootFiles = [...entry.rootFiles];
-    const preferred = rootFiles.find((f) => /\/index\.[jt]sx?$/.test(f)) || rootFiles[0];
-    makeCard(dir, "route", { routes: entry.routes, rootFile: preferred });
+    const indexRoot = rootFiles.find((f) => INDEX_RE.test(f));
+    if (rootFiles.length >= 2 && !indexRoot) {
+      // várias telas soltas na mesma pasta (pages/Home.tsx, pages/About.tsx): um card por arquivo
+      for (const file of rootFiles) makeCard(dir, "route", { file, rootFile: file, routes: entry.routesByFile.get(file) });
+    } else {
+      const routes = [];
+      for (const list of entry.routesByFile.values()) routes.push(...list);
+      makeCard(dir, "route", { routes, rootFile: indexRoot || rootFiles[0] });
+    }
   }
 
-  // compartilhados: diretório mais alto, não-barrel, com index.* sob atoms/molecules/organisms/templates
-  const dirsWithIndex = new Map(); // dir -> index file
+  // compartilhados: diretório mais alto, não-barrel, com index.*; sem nenhum, um card por arquivo solto
+  const dirsWithIndex = new Map();
   for (const file of allFiles) {
-    if (/\/index\.[jt]sx?$/.test(file) && !SPEC_RE.test(file)) dirsWithIndex.set(path.posix.dirname(file), file);
+    if (INDEX_RE.test(file) && !SPEC_RE.test(file)) dirsWithIndex.set(path.posix.dirname(file), file);
   }
-  for (const tier of SHARED_TIERS) {
-    const tierDir = `components/${tier}`;
+  const sharedCardsIn = (root, lane, depth) => {
     const candidates = [...dirsWithIndex.keys()]
-      .filter((d) => d.startsWith(`${tierDir}/`))
+      .filter((d) => d.startsWith(`${root}/`))
       .filter((d) => {
         const info = getInfo(dirsWithIndex.get(d));
         return info && !info.isBarrel;
@@ -153,12 +266,43 @@ function buildIndex(srcDir) {
       if (taken.some((t) => dir.startsWith(`${t}/`))) continue;
       taken.push(dir);
       if (cardByDir.has(dir)) continue;
-      makeCard(dir, "shared", { rootFile: dirsWithIndex.get(dir) });
+      makeCard(dir, "shared", { lane, rootFile: dirsWithIndex.get(dir) });
+    }
+    if (taken.length) return;
+    for (const file of filesByDir.get(root) || []) {
+      if (!isCodeFile(file) || INDEX_RE.test(file) || cardByFile.has(file)) continue;
+      makeCard(root, "shared", { lane, file, rootFile: file });
+    }
+    if (depth < 2) {
+      for (const sub of [...(subdirs.get(root) || [])].sort()) sharedCardsIn(sub, `${lane}/${path.posix.basename(sub)}`, depth + 1);
+    }
+  };
+  for (const root of sharedRoots) sharedCardsIn(root, sharedLaneOf(root), 0);
+
+  // sem nenhuma rota encontrada: cada pasta de features/pages/screens/... vira um card
+  if (!cards.some((c) => c.kind === "route")) {
+    const featureRoots = [...allDirs]
+      .filter((d) => FEATURE_ROOTS.has(path.posix.basename(d).toLowerCase()) && !isSharedFile(`${d}/x`))
+      .sort((a, b) => a.split("/").length - b.split("/").length);
+    const used = [];
+    for (const root of featureRoots) {
+      if (used.some((r) => root.startsWith(`${r}/`))) continue;
+      used.push(root);
+      const lane = path.posix.basename(root);
+      for (const dir of [...(subdirs.get(root) || [])].sort()) {
+        if (cardByDir.has(dir)) continue;
+        const files = (filesByDir.get(dir) || []).filter(isCodeFile);
+        makeCard(dir, "feature", { lane, rootFile: files.find((f) => INDEX_RE.test(f)) || files[0] || null });
+      }
+      for (const file of filesByDir.get(root) || []) {
+        if (isCodeFile(file) && !INDEX_RE.test(file) && !cardByFile.has(file)) makeCard(root, "feature", { lane, file, rootFile: file });
+      }
     }
   }
 
   const cardDirs = new Set(cardByDir.keys());
   const cardOfFile = (rel) => {
+    if (cardByFile.has(rel)) return cardByFile.get(rel);
     let dir = path.posix.dirname(rel);
     while (dir && dir !== ".") {
       if (cardDirs.has(dir)) return cardByDir.get(dir);
@@ -193,49 +337,48 @@ function buildIndex(srcDir) {
   };
 
   // ── 4. Árvore de pasta + dependências por card ───────────────────────
-  const filesByDir = new Map();
-  for (const file of allFiles) {
-    const dir = path.posix.dirname(file);
-    if (!filesByDir.has(dir)) filesByDir.set(dir, []);
-    filesByDir.get(dir).push(file);
-  }
-  const subdirs = new Map();
-  for (const dir of filesByDir.keys()) {
-    let child = dir;
-    while (child && child !== ".") {
-      const parent = path.posix.dirname(child);
-      if (!subdirs.has(parent)) subdirs.set(parent, new Set());
-      subdirs.get(parent).add(child);
-      child = parent;
-    }
-  }
+  const fileNode = (file, rootFile) => ({ type: "file", name: path.posix.basename(file), path: file, kind: fileKind(file), isRoot: file === rootFile });
 
-  const buildTree = (dir, ownerDir, rootFile) => {
+  const buildTree = (dir, owner) => {
     const nodes = [];
     const files = (filesByDir.get(dir) || []).slice().sort();
-    const fileNode = (file) => ({ type: "file", name: path.posix.basename(file), path: file, kind: fileKind(file), isRoot: file === rootFile });
-    if (files.includes(rootFile)) nodes.push(fileNode(rootFile)); // arquivo principal sempre no topo
-    const children = [...(subdirs.get(dir) || [])].sort();
-    for (const child of children) {
-      if (child === ownerDir) continue;
-      const name = path.posix.basename(child);
-      if (cardDirs.has(child) && child !== ownerDir) {
-        nodes.push({ type: "card", name, path: child, cardId: child });
+    if (files.includes(owner.rootFile)) nodes.push(fileNode(owner.rootFile, owner.rootFile)); // arquivo principal sempre no topo
+    for (const child of [...(subdirs.get(dir) || [])].sort()) {
+      if (child === owner.dir) continue;
+      if (cardDirs.has(child)) {
+        nodes.push({ type: "card", name: path.posix.basename(child), path: child, cardId: child });
         continue;
       }
-      nodes.push({ type: "dir", name, path: child, children: buildTree(child, ownerDir, rootFile) });
+      nodes.push({ type: "dir", name: path.posix.basename(child), path: child, children: buildTree(child, owner) });
     }
+    const shownCards = new Set();
     for (const file of files) {
-      if (file !== rootFile) nodes.push(fileNode(file));
+      if (file === owner.rootFile) continue;
+      const fileCard = cardByFile.get(file);
+      if (fileCard && fileCard !== owner) {
+        if (!shownCards.has(fileCard.id)) nodes.push({ type: "card", name: fileCard.name, path: fileCard.file, cardId: fileCard.id });
+        shownCards.add(fileCard.id);
+        continue;
+      }
+      nodes.push(fileNode(file, owner.rootFile));
     }
     return nodes;
+  };
+  const treeOf = (card) => {
+    if (!card.file) return buildTree(card.dir, card);
+    const files = stemFiles(card.file).sort((a, b) => (a === card.rootFile ? -1 : b === card.rootFile ? 1 : a.localeCompare(b)));
+    return files.map((f) => fileNode(f, card.rootFile));
   };
   const countFiles = (nodes) => nodes.reduce((n, node) => n + (node.type === "file" ? 1 : node.type === "dir" ? countFiles(node.children) : 0), 0);
 
   const ownFilesOf = (card) => {
+    if (card.file) return stemFiles(card.file);
     const out = [];
     const visit = (dir) => {
-      for (const f of filesByDir.get(dir) || []) out.push(f);
+      for (const f of filesByDir.get(dir) || []) {
+        const fc = cardByFile.get(f);
+        if (!fc || fc === card) out.push(f);
+      }
       for (const child of subdirs.get(dir) || []) {
         if (child !== card.dir && cardDirs.has(child)) continue;
         visit(child);
@@ -256,8 +399,8 @@ function buildIndex(srcDir) {
         for (const target of edgesOf(file)) {
           if (own.has(target) || visited.has(target) || !JS_RE.test(target)) continue;
           visited.add(target);
-          if (target.startsWith("services/api/http/")) continue; // infra: não é o culpado de nada
-          const category = depCategory(target);
+          if (isInfra(target)) continue; // infra: não é o culpado de nada
+          const category = depCategory(target, isSharedFile);
           const owner = cardOfFile(target);
           if (!found.has(target) && found.size < MAX_DEPS) {
             found.set(target, { file: target, category, cardId: owner ? owner.id : null, depth });
@@ -271,32 +414,41 @@ function buildIndex(srcDir) {
   };
 
   for (const card of cards) {
-    card.tree = buildTree(card.dir, card.dir, card.rootFile);
+    card.tree = treeOf(card);
     card.fileCount = countFiles(card.tree);
     card.deps = depsOf(card);
     card.hasSpec = ownFilesOf(card).some((f) => SPEC_RE.test(f));
   }
 
+  // Ordem das faixas: srcMap.laneOrder (papéis) primeiro, depois alfabética; "Outros" e compartilhados no fim.
+  const order = profile.laneOrder || [];
   const laneRank = (lane) => {
-    const i = LANE_ORDER.indexOf(laneRole(lane));
-    return i === -1 ? LANE_ORDER.length : i;
+    const role = laneRole(lane);
+    const i = order.indexOf(role);
+    if (i !== -1) return i;
+    if (role === SHARED_LANE) return order.length + 2;
+    if (role === OTHER_LANE) return order.length + 1;
+    return order.length;
   };
   cards.sort((a, b) => laneRank(a.lane) - laneRank(b.lane) || a.lane.localeCompare(b.lane) || a.name.localeCompare(b.name));
 
   return {
-    version: 1,
+    version: 2,
     generatedAt: Date.now(),
     elapsedMs: Date.now() - started,
     cards,
+    infra,
+    sharedRoots,
     stats: {
       files: allFiles.length,
       routeEntries: routeEntries.length,
       routeCards: cards.filter((c) => c.kind === "route").length,
       sharedCards: cards.filter((c) => c.kind === "shared").length,
+      featureCards: cards.filter((c) => c.kind === "feature").length,
       unresolvedPaths: routeEntries.filter((e) => !e.routePath).length,
     },
     files: allFiles.filter((f) => JS_RE.test(f)),
   };
 }
 
-module.exports = { buildIndex };
+module.exports = { buildIndex, depCategory, laneFor, detectInfra, detectSharedRoots };

@@ -5,10 +5,10 @@ const fs = require("fs");
 const path = require("path");
 
 const extensionPath = path.resolve(__dirname, "..");
-// Abre o Dev Host já com o proz-frontend como pasta de trabalho (a extensão detecta o projeto por ela).
+// Abre o Dev Host já com o projeto como pasta de trabalho (a extensão detecta o projeto por ela).
 const projectRoot = process.env.SRC_MAP_PROJECT_ROOT || process.argv[2];
 if (!projectRoot) {
-  console.error("Uso: node scripts/start-extension.js <caminho do proz-frontend> (ou defina SRC_MAP_PROJECT_ROOT)");
+  console.error("Uso: node scripts/start-extension.js <caminho do projeto> (ou defina SRC_MAP_PROJECT_ROOT)");
   process.exit(1);
 }
 

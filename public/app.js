@@ -45,7 +45,10 @@ let clicks = []; // mais antigo primeiro; só metadados (tag, componente, arquiv
 let errors = []; // mais recente primeiro; só metadados (sem mensagem de erro)
 let cardErr = new Map(); // cardId -> { strong: [erro], weak: [erro] }
 const MAX_WEAK_CARDS = 25;
-const INFRA_PREFIXES = ["services/api/http/"];
+const KIND_LABEL = { route: "rota", shared: "compartilhado", feature: "feature" };
+const kindLabel = (card) => KIND_LABEL[card.kind] || card.kind;
+const cardPath = (card) => card.file || card.dir;
+const routeLabel = (route) => route.routePath || route.routeKey || "(rota)";
 let importers = new Map(); // cardId -> cards que importam arquivos dele
 let graphCardId = null;
 let graphRouteKey = null;
@@ -171,12 +174,15 @@ function collectNames(nodes, out) {
 
 function prepare(payload) {
   index = payload;
+  const projectBtn = $("project-btn");
+  projectBtn.textContent = `📁 ${payload.project?.name || "projeto"}`;
+  projectBtn.title = `${payload.root || ""}\nClique para trocar de projeto`;
   cardsById = new Map();
   for (const card of index.cards) {
     cardsById.set(card.id, card);
     const names = collectNames(card.tree, []);
     const routes = card.routes.map((r) => `${r.routePath || ""} ${r.routeKey || ""}`);
-    card._hay = [card.name, card.dir, ...routes, ...names].join(" ").toLowerCase();
+    card._hay = [card.name, cardPath(card), ...routes, ...names].join(" ").toLowerCase();
   }
   index.filesLower = index.files.map((f) => f.toLowerCase());
   fileCards = new Map();
@@ -253,15 +259,15 @@ function renderCard(card) {
 
   if (showRoutesEl.checked && card.routes.length) {
     const first = card.routes[0];
-    const label = first.routePath || (first.routeKey ? `ROUTE.${first.routeKey}` : "(rota)");
+    const label = routeLabel(first);
     const more = card.routes.length > 1 ? `  +${card.routes.length - 1}` : "";
     node.appendChild(el("div", "meta route", label + more));
   } else if (card.kind === "shared") {
-    node.appendChild(el("div", "meta", card.dir.replace(/^components\//, "")));
+    node.appendChild(el("div", "meta", cardPath(card).replace(/^components\//, "")));
   } else {
     node.appendChild(el("div", "meta", `${card.fileCount} arquivos`));
   }
-  node.title = `${card.dir}\n${card.fileCount} arquivos · ${card.deps.length} dependências`;
+  node.title = `${index.srcLabel || ""}${cardPath(card)}\n${card.fileCount} arquivos · ${card.deps.length} dependências`;
   node.addEventListener("click", () => openCard(card.id));
   return node;
 }
@@ -311,7 +317,7 @@ function renderFileHits() {
 function render() {
   treeEl.textContent = "";
   if (!index) {
-    treeEl.appendChild(el("div", "empty", "Indexando o proz-frontend…"));
+    treeEl.appendChild(el("div", "empty", "Indexando o projeto…"));
     layoutStage();
     return;
   }
@@ -416,8 +422,8 @@ function openCard(id) {
   if (!card) return;
   currentCard = card;
   $("details-title").textContent = card.name;
-  $("details-kind").textContent = card.kind === "route" ? "rota" : "compartilhado";
-  $("details-path").textContent = `src/${card.dir} · ${card.fileCount} arquivos`;
+  $("details-kind").textContent = kindLabel(card);
+  $("details-path").textContent = `${index.srcLabel || ""}${cardPath(card)} · ${card.fileCount} arquivos`;
   $("open-root").disabled = !card.rootFile;
   detailsBodyEl.textContent = "";
   const cardErrors = errorsOf(card.id);
@@ -427,7 +433,7 @@ function openCard(id) {
     detailsBodyEl.appendChild(el("div", "section-title", `Rotas (${card.routes.length})`));
     for (const route of card.routes) {
       const row = el("div", "route-row");
-      row.appendChild(el("span", "rpath", route.routePath || (route.routeKey ? `ROUTE.${route.routeKey}` : "(rota)")));
+      row.appendChild(el("span", "rpath", routeLabel(route)));
       row.appendChild(el("span", "rfile", route.routeFile));
       row.title = "Abrir onde a rota é declarada";
       row.addEventListener("click", () => openFile(route.routeFile));
@@ -471,7 +477,8 @@ const clock = (at) => {
   const d = new Date(at);
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 };
-const isInfra = (file) => INFRA_PREFIXES.some((prefix) => file.startsWith(prefix));
+// Encanamento HTTP do projeto (index.infra: srcMap.infraPaths ou detectado por nome).
+const isInfra = (file) => (index?.infra || []).some((p) => (p.endsWith("/") ? file.startsWith(p) : file === p));
 const cardName = (id) => (cardsById.get(id) ? cardsById.get(id).name : id);
 
 function errorWhere(error) {
@@ -931,7 +938,7 @@ function graphSources(card) {
   if (card.routes.length) {
     const items = card.routes.map((route) => ({
       key: `${route.routeFile}|${route.routePath || route.routeKey}`,
-      title: route.routePath || (route.routeKey ? `ROUTE.${route.routeKey}` : "(rota)"),
+      title: routeLabel(route),
       sub: baseName(route.routeFile),
       file: route.routeFile,
     }));
@@ -988,7 +995,7 @@ function spacer(height) {
 function renderGraph() {
   graphStageEl.textContent = "";
   if (!index) {
-    graphStageEl.appendChild(el("div", "empty", "Indexando o proz-frontend…"));
+    graphStageEl.appendChild(el("div", "empty", "Indexando o projeto…"));
     fitGraph();
     return;
   }
@@ -1061,14 +1068,14 @@ function renderGraph() {
   if (sources.more) left.body.lastChild.addEventListener("click", () => openCard(card.id));
 
   center.body.appendChild(spacer((maxHeight - GRAPH_NODE_H) / 2));
-  const cardNode = gnode(card.name, card.dir.replace(/^components\//, ""), { cls: "g-card", tip: `${card.dir}\nClique para ver os arquivos`, portIn: true, portOut: true });
+  const cardNode = gnode(card.name, cardPath(card).replace(/^components\//, ""), { cls: "g-card", tip: `${cardPath(card)}\nClique para ver os arquivos`, portIn: true, portOut: true });
   cardNode.addEventListener("click", () => openCard(card.id));
   center.body.appendChild(cardNode);
   const panel = el("div", "g-panel");
   panel.appendChild(el("div", "g-panel-label", "RESUMO"));
   panel.appendChild(el("div", "g-panel-title", "Como se conectam"));
   const facts = [
-    ["Tipo", card.kind === "route" ? "rota" : "compartilhado"],
+    ["Tipo", kindLabel(card)],
     ["Papel", card.role],
     ["Arquivos", String(card.fileCount)],
     ["Dependências", String(card.deps.length)],
@@ -1121,7 +1128,7 @@ function renderGraph() {
 
   const foot = el("div", "g-foot");
   foot.appendChild(el("span", "g-foot-line"));
-  foot.appendChild(el("span", "g-foot-text", "src-map · proz-frontend"));
+  foot.appendChild(el("span", "g-foot-text", `src-map · ${index?.project?.name || "projeto"}`));
   foot.appendChild(el("span", "g-foot-line"));
   graphStageEl.appendChild(foot);
 
@@ -1270,6 +1277,8 @@ $("clear-errors-btn").addEventListener("click", () => {
   applyRuntimeClasses();
   if (currentCard) openCard(currentCard.id);
 });
+$("project-btn").addEventListener("click", () => send({ type: "selectProject" }));
+
 $("reindex-btn").addEventListener("click", () => {
   setStatus("indexando...", "");
   send({ type: "reindex" });

@@ -2,18 +2,61 @@
 
 const path = require("path");
 
-const EXTS = [".js", ".jsx", ".ts", ".tsx"];
+const EXTS = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"];
 
-// fileSet: caminhos relativos a src/ (posix). getInfo(rel) -> info do parse.js
-function createResolver(fileSet, getInfo) {
-  function resolveModule(fromRel, spec) {
-    let base;
-    if (spec.startsWith(".")) base = path.posix.join(path.posix.dirname(fromRel), spec);
-    else if (spec.startsWith("@components/")) base = `components/${spec.slice("@components/".length)}`;
-    else base = spec; // baseUrl = src (jsconfig)
+// Caminho absoluto -> relativo à pasta de código (posix), ou null se cair fora dela.
+function relInside(srcDir, abs) {
+  const rel = path.relative(srcDir, abs);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return rel.split(path.sep).join("/");
+}
+
+// fileSet: caminhos relativos à pasta de código (posix). getInfo(rel) -> info do parse.js
+// profile: { srcDir, aliases: [{ key, target, wildcard?, exact? }], baseDirs: [abs] } (ver project.js)
+function createResolver(fileSet, getInfo, profile = {}) {
+  const srcDir = profile.srcDir || null;
+  const aliases = srcDir
+    ? (profile.aliases || [])
+        .map((a) => ({ ...a, rel: relInside(srcDir, a.target) }))
+        .filter((a) => a.rel !== null)
+        .sort((a, b) => b.key.length - a.key.length)
+    : [];
+  const baseRels = srcDir ? (profile.baseDirs || []).map((d) => relInside(srcDir, d)).filter((d) => d !== null) : [];
+
+  const join = (base, rest) => path.posix.normalize(path.posix.join(base || ".", rest)).replace(/^\.\/?/, "");
+
+  function lookup(base) {
+    if (!base || base.startsWith("..")) return null;
     if (fileSet.has(base)) return base;
-    for (const ext of EXTS) if (fileSet.has(base + ext)) return base + ext;
+    // import "./x.js" num arquivo .ts (moduleResolution bundler/node16)
+    const noExt = base.replace(/\.(js|jsx|mjs|cjs)$/, "");
+    for (const ext of EXTS) if (fileSet.has(noExt + ext)) return noExt + ext;
     for (const ext of EXTS) if (fileSet.has(`${base}/index${ext}`)) return `${base}/index${ext}`;
+    return null;
+  }
+
+  function candidates(fromRel, spec) {
+    if (spec.startsWith(".")) return [join(path.posix.dirname(fromRel), spec)];
+    const out = [];
+    for (const alias of aliases) {
+      if (alias.wildcard) {
+        if (spec.startsWith(alias.key)) out.push(join(alias.rel, spec.slice(alias.key.length)));
+      } else if (alias.exact) {
+        if (spec === alias.key) out.push(alias.rel);
+      } else if (spec === alias.key || spec.startsWith(`${alias.key}/`)) {
+        out.push(join(alias.rel, spec.slice(alias.key.length).replace(/^\//, "")));
+      }
+    }
+    for (const base of baseRels) out.push(join(base, spec)); // baseUrl / module-resolver root
+    return out;
+  }
+
+  function resolveModule(fromRel, spec) {
+    if (typeof spec !== "string" || !spec) return null;
+    for (const base of candidates(fromRel, spec)) {
+      const hit = lookup(base);
+      if (hit) return hit;
+    }
     return null;
   }
 
@@ -60,4 +103,4 @@ function createResolver(fileSet, getInfo) {
   return { resolveModule, resolveExport, resolveImportBinding };
 }
 
-module.exports = { createResolver };
+module.exports = { createResolver, relInside, EXTS };

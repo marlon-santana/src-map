@@ -19,7 +19,7 @@
         <button class="view-tab" data-mode="errors" id="errors-tab">Erros</button>
       </div>
       <div class="view-tabs" id="role-tabs"></div>
-      <label class="filter-toggle" title="Esconde a seção Compartilhados (atoms, molecules, organisms, templates)">
+      <label class="filter-toggle" title="Esconde a seção Compartilhados (components/ui/shared, ou atoms/molecules/organisms/templates)">
         <input type="checkbox" id="hide-shared" /> esconder compartilhados
       </label>
       <label class="filter-toggle" title="Rola o mapa até o card da rota em que você está">
@@ -34,11 +34,12 @@
       <label class="filter-toggle" title="Mostra o path da rota em cada card">
         <input type="checkbox" id="show-routes" checked /> mostrar rotas
       </label>
-      <button class="clear-btn" id="launch-btn" title="Sobe o dev server (se preciso) e abre um Chrome com perfil próprio em localhost">Iniciar</button>
+      <button class="clear-btn" id="launch-btn" title="Sobe o dev server do projeto (se preciso) e abre um Chrome com perfil próprio no app">Iniciar</button>
       <button class="clear-btn" id="attach-btn" title="Conecta a um Chrome já aberto com --remote-debugging-port">Anexar</button>
       <button class="clear-btn hidden" id="disconnect-btn" title="Para de observar o Chrome">Desconectar</button>
       <button class="clear-btn" id="clear-errors-btn" title="Limpa todos os erros capturados">Limpar erros</button>
       <button class="clear-btn" id="reset-map-btn" title="Zera o mapa: limpa rastro de rotas e erros, volta o zoom para 100% e rola para o topo">Resetar mapa</button>
+      <button class="clear-btn" id="project-btn" title="Projeto mapeado — clique para trocar">projeto…</button>
       <button class="clear-btn" id="reindex-btn" title="Refaz o índice a partir do disco">Reindexar</button>
     </header>
     <div id="trail" class="trail hidden" aria-label="Últimas rotas visitadas"></div>
