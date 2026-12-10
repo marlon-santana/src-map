@@ -14,13 +14,28 @@ const FILES_MS = 1500;
 const DEDUPE_MS = 1500;
 const MAX_REQUESTS = 300;
 
-// Roda dentro da página: devolve só nomes de arquivo dos fibers montados (React 17 dev expõe _debugSource).
+// Roda dentro da página: devolve só nomes de arquivo dos fibers montados (_debugSource do React em modo dev).
+// Raiz legada (ReactDOM.render, React ≤17: _reactRootContainer) e createRoot (React 18: __reactContainer$…).
 const WALKER = `(() => {
   const roots = [];
-  const containers = [document.getElementById('root'), ...document.querySelectorAll('body > *')];
+  const rootOf = (c) => {
+    if (!c) return null;
+    const legacy = c._reactRootContainer;
+    if (legacy) {
+      const fiber = legacy._internalRoot ? legacy._internalRoot.current : legacy.current;
+      if (fiber) return fiber;
+    }
+    for (const key in c) {
+      if (key.startsWith('__reactContainer$')) {
+        const host = c[key];
+        return (host && host.stateNode && host.stateNode.current) || host || null;
+      }
+    }
+    return null;
+  };
+  const containers = [document.getElementById('root'), document.getElementById('__next'), document.getElementById('app'), ...document.querySelectorAll('body > *')];
   for (const c of containers) {
-    const r = c && c._reactRootContainer;
-    const fiber = r && (r._internalRoot ? r._internalRoot.current : r.current);
+    const fiber = rootOf(c);
     if (fiber && !roots.includes(fiber)) roots.push(fiber);
   }
   const files = new Set();
@@ -94,8 +109,9 @@ const safeClassName = (name) => (typeof name === "string" && /^[A-Za-z_$][\w$]{0
 // Observa o app no Chrome via CDP. Só metadados saem daqui: o texto da mensagem de erro, URLs com query
 // e corpos de request/response nunca são lidos, guardados nem repassados.
 class RuntimeMonitor extends EventEmitter {
-  constructor({ appUrl, debugPort, getSrcDir }) {
+  constructor({ appUrl, debugPort, getSrcDir, getInfra = () => [] }) {
     super();
+    this.getInfra = getInfra;
     this.appUrl = appUrl;
     this.appOrigin = new URL(appUrl).origin;
     this.debugPort = debugPort;
@@ -330,7 +346,7 @@ class RuntimeMonitor extends EventEmitter {
     const syncFrames = (details.stackTrace && details.stackTrace.callFrames) || frames; // render só vale na pilha síncrona
     const kind = isPromise ? "rejection" : looksLikeRenderError(syncFrames) ? "render" : "exception";
     const srcFrames = await resolveFrames(frames, { mapper: this.mapper, srcDir: this.getSrcDir() });
-    const { culprit, path } = pickCulprit(srcFrames, "exception");
+    const { culprit, path } = pickCulprit(srcFrames, "exception", this.getInfra());
     this._emitError(tab, { kind, errorClass, culprit, path, http: null });
   }
 
@@ -343,11 +359,12 @@ class RuntimeMonitor extends EventEmitter {
     } catch {
       return;
     }
-    if (origin === this.appOrigin && /^\/(static|sockjs-node|ws)\b|hot-update/.test(endpoint)) return;
+    // ruído do dev server (CRA, Vite, Next, webpack HMR)
+    if (origin === this.appOrigin && /^\/(static|sockjs-node|ws|_next|__nextjs\w*|@vite|@fs|@id|@react-refresh|node_modules|__webpack_hmr)\b|hot-update/.test(endpoint)) return;
     const frames = flattenStack(info.stack);
     const srcFrames = await resolveFrames(frames, { mapper: this.mapper, srcDir: this.getSrcDir() });
     if (!srcFrames.length) return; // chamada que não nasceu no código do app (analytics, extensões…)
-    const { culprit, path } = pickCulprit(srcFrames, "http");
+    const { culprit, path } = pickCulprit(srcFrames, "http", this.getInfra());
     this._emitError(tab, {
       kind: "http",
       errorClass: status ? `HTTP ${status}` : "NetworkError",

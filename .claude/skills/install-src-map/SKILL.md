@@ -11,7 +11,7 @@ idempotent.
 
 ## Rules
 
-- Install the extension only. Do not start the proz-frontend dev server, do not
+- Install the extension only. Do not start the project's dev server, do not
   open Chrome, do not read `.env` files or the user's project code, and never
   ask the user for tokens or passwords.
 - No `sudo`, no `--no-verify`, no changes to PATH or system settings.
@@ -40,10 +40,12 @@ idempotent.
    to filter). If it does not, report the exact error from step 4.
 6. **Tell the user what only they can do**, in order:
    1. Reload VS Code: Command Palette → **Developer: Reload Window**.
-   2. Open the proz-frontend folder in VS Code (or set `srcMap.projectRoot`).
+   2. Open the React project folder in VS Code (any repo with a `package.json`;
+      or set `srcMap.projectRoot`). Paths, aliases, port and dev command are
+      detected; the `srcMap.*` settings override them.
    3. Open the map: **src-map** icon in the sidebar, or the command
       **src-map: Abrir mapa**.
-   4. For live route and errors: **Iniciar** (starts `npm start` if needed and
+   4. For live route and errors: **Iniciar** (starts the project's dev script if needed and
       opens a dedicated Chrome) or **Anexar** (to a Chrome opened with
       `--remote-debugging-port=9222`).
    5. If `code` was not found: run **Shell Command: Install 'code' command in

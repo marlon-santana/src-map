@@ -6,7 +6,7 @@ const CLICK_BINDING = "__srcMapClick";
 const MAX_CHAIN = 8;
 
 // Roda dentro da página (injetado via CDP; o repo do app não é tocado). Escuta o clique em fase de captura,
-// sem impedir nem alterar nada, e sobe pelos fibers do React até o primeiro que tenha `_debugSource` em src/
+// sem impedir nem alterar nada, e sobe pelos fibers do React até o primeiro que tenha `_debugSource` fora de node_modules
 // — o JSX onde o elemento clicado foi escrito. Só nomes de componente/tag, arquivo:linha e data-testid saem
 // daqui: texto, valores, classes, href e aria-label nunca são lidos.
 const CLICK_HOOK = `(() => {
@@ -25,7 +25,7 @@ const CLICK_HOOK = `(() => {
   };
   const inSrc = (source) => {
     const file = source && typeof source.fileName === 'string' ? source.fileName.replace(/\\\\/g, '/') : '';
-    return file.includes('/src/') && !file.includes('/node_modules/');
+    return file !== '' && !file.includes('/node_modules/');
   };
   const entry = (name, source) => ({
     n: String(name || '').slice(0, 60),
@@ -97,7 +97,7 @@ function resolveSource(entry, srcDir) {
 }
 
 // O payload vem da página (código do app + libs): trata como não confiável. Devolve só campos conhecidos,
-// com arquivo validado contra <projeto>/src, ou null se não der para ancorar o clique em src/.
+// com arquivo validado contra a pasta de código do projeto, ou null se não der para ancorar o clique nela.
 function sanitizeClick(payload, srcDir) {
   let raw;
   try {
