@@ -136,7 +136,7 @@
   "scripts": {
     "start:extension": "node scripts/start-extension.js",
     "index": "node scripts/index-cli.js",
-    "test": "node --test test/",
+    "test": "node --test \"test/*.test.js\"",
     "test:e2e-click": "node scripts/e2e-click.js"
   },
   "dependencies": {
